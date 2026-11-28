@@ -1,7 +1,7 @@
 # MikroTik Payment Gateway
 <img src="logo.png" width="300" alt="Logo" align="right"/>
 
-Payment Gateway MikroTik Integrasi dengan Gopay Dan Qiospay
+Payment Gateway MikroTik Integrasi dengan Gopay Dan Shopeepay
 
 <a href="https://github.com/maizil41/mikrotik-pakasir-payment"><img src="https://img.shields.io/github/languages/code-size/maizil41/mikrotik-pakasir-payment" alt="GitHub Code Size"></a>
 <a href="https://github.com/maizil41/mikrotik-pakasir-payment"><img src="https://img.shields.io/github/license/maizil41/mikrotik-pakasir-payment" alt="GitHub License"></a>
