@@ -32,12 +32,12 @@ Untuk `openwrt 24` dan lebih rendah:
 
 Unduh IPK
 ```bash
-wget -O /tmp/luci-app-wifi-payment_1.3_all.ipk https://github.com/Maizil41/mikrotik-pakasir-payment/releases/download/V1.3/luci-app-wifi-payment_1.3_all.ipk
+wget -O /tmp/luci-app-wifi-payment_2.2_all.ipk https://github.com/Maizil41/mikrotik-pakasir-payment/releases/download/V2.2/luci-app-wifi-payment_2.2_all.ipk
 ```
 
 Pasang IPK
 ```bash
-opkg install /tmp/luci-app-wifi-payment_1.3_all.ipk
+opkg install /tmp/luci-app-wifi-payment_2.2_all.ipk
 ```
 <br/>
 
