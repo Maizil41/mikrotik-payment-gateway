@@ -1,10 +1,9 @@
-axios@1.18.1
+axios@1.19.0
 cors@2.8.6
 crypto@1.0.1
 dayjs@1.11.21
 express@5.2.1
 node-routeros@1.6.8
-pakasir-sdk@1.0.5
 qrcode@1.5.4
 sharp@0.34.5
 sqlite3@5.1.7

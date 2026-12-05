@@ -9,16 +9,42 @@ NODE_PATH="/usr/bin/node"
 PID_FILE="/var/run/$APP_NAME.pid"
 LOG_FILE="/var/log/$APP_NAME.log"
 
+GOPAY_APP="gobiz-dashboard"
+GOPAY_PATH="/etc/wifi-payment/api/gobiz-dashboard"
+GOPAY_PID_FILE="/var/run/$GOPAY_APP.pid"
+GOPAY_LOG_FILE="/var/log/$GOPAY_APP.log"
+
+SHOPEE_APP="shopeepay-dash"
+SHOPEE_BIN="/etc/wifi-payment/api/shopeepay-dash"
+
 start() {
     echo "Starting $APP_NAME..."
     if [ -f "$PID_FILE" ] && kill -0 $(cat "$PID_FILE") 2>/dev/null; then
         echo "$APP_NAME is already running"
-        return 1
+    else
+        cd /etc/wifi-payment/
+        nohup $NODE_PATH $APP_PATH >> $LOG_FILE 2>&1 &
+        echo $! > $PID_FILE
+        echo "$APP_NAME started with PID $(cat $PID_FILE)"
     fi
-    cd /etc/wifi-payment/
-    nohup $NODE_PATH $APP_PATH >> $LOG_FILE 2>&1 &
-    echo $! > $PID_FILE
-    echo "$APP_NAME started with PID $(cat $PID_FILE)"
+
+    PROVIDER=$(uci -q get wifi-payment.settings.api_provider)
+    [ -z "$PROVIDER" ] && PROVIDER=$(uci -q get wifi-payment.@config[0].api_provider)
+    [ -z "$PROVIDER" ] && PROVIDER="gopay"
+
+    if [ "$PROVIDER" = "shopee" ]; then
+        echo "Starting $SHOPEE_APP..."
+        $SHOPEE_BIN start
+    else
+        echo "Starting $GOPAY_APP..."
+        if [ -f "$GOPAY_PID_FILE" ] && kill -0 $(cat "$GOPAY_PID_FILE") 2>/dev/null; then
+            echo "$GOPAY_APP is already running"
+        else
+            nohup $GOPAY_PATH >> $GOPAY_LOG_FILE 2>&1 &
+            echo $! > $GOPAY_PID_FILE
+            echo "$GOPAY_APP started with PID $(cat $GOPAY_PID_FILE)"
+        fi
+    fi
 }
 
 stop() {
@@ -30,15 +56,31 @@ stop() {
     else
         echo "$APP_NAME is not running"
     fi
+
+    echo "Menghentikan $GOPAY_APP..."
+    if [ -f "$GOPAY_PID_FILE" ]; then
+        GOPAY_PID=$(cat "$GOPAY_PID_FILE")
+        rm -f "$GOPAY_PID_FILE"
+        kill $GOPAY_PID 2>/dev/null && echo "$GOPAY_APP stopped"
+    else
+        echo "$GOPAY_APP is not running"
+    fi
+
+    echo "Menghentikan $SHOPEE_APP..."
+    if [ -x "$SHOPEE_BIN" ]; then
+        $SHOPEE_BIN stop 2>/dev/null
+    fi
+    killall shopeepay-dashboard shopee-dashboard 2>/dev/null
 }
 
 reload() {
-    enabled=$(uci get wifi-payment.@wifi_payment[0].enabled 2>/dev/null)
-    if [ "$enabled" != "0" ]; then
+    enabled=$(uci -q get wifi-payment.settings.enabled)
+    [ -z "$enabled" ] && enabled=$(uci -q get wifi-payment.@wifi_payment[0].enabled)
+    if [ "$enabled" != "1" ]; then
         stop
         return 0
     fi
-    start
+    restart
 }
 
 restart() {

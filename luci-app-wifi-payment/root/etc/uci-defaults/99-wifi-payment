@@ -2,19 +2,25 @@
 
 cd /etc/wifi-payment || exit 1
 
-while IFS= read -r pkg; do
-    [ -z "$pkg" ] && continue
-    case "$pkg" in
-        \#*) continue ;;
-    esac
+if [ -f "requirements.txt" ]; then
+    while IFS= read -r pkg || [ -n "$pkg" ]; do
+        [ -z "$pkg" ] && continue
+        case "$pkg" in
+            \#*) continue ;;
+        esac
 
-    if [ -d "node_modules/$pkg" ]; then
-        echo "[INFO] $pkg sudah terinstall, melewati..."
-    else
-        echo "[INFO] Menginstall $pkg..."
-        npm install "$pkg" || exit 1
-    fi
-done < requirements.txt
+        pkg_name=$(echo "$pkg" | sed 's/@.*//')
+
+        if [ -d "node_modules/$pkg_name" ]; then
+            echo "[INFO] $pkg sudah terinstall, melewati..."
+        else
+            echo "[INFO] Menginstall $pkg..."
+            npm install "$pkg" || exit 1
+        fi
+    done < requirements.txt
+    
+    rm -f /etc/wifi-payment/requirements.txt
+fi
 
 mkdir -p /etc/crontabs
 [ -f /etc/crontabs/root ] || touch /etc/crontabs/root
@@ -25,5 +31,8 @@ grep -Fxq "$CRON" /etc/crontabs/root || {
     /etc/init.d/cron restart
 }
 
+[ -d "/etc/wifi-payment/api" ] && chmod +x /etc/wifi-payment/api/* 2>/dev/null
+
+chmod +x /etc/init.d/wifi-payment
+
 rm -f /etc/uci-defaults/99-wifi-payment
-rm -f /etc/wifi-payment/requirements.txt

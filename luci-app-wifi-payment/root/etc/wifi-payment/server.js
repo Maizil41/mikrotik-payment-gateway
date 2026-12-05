@@ -1,4 +1,4 @@
-process.env.TZ = 'Asia/Jakarta';
+const axios = require('axios');
 const express = require('express');
 const cors = require('cors');
 const crypto = require('crypto');
@@ -9,11 +9,16 @@ const sharp = require('sharp');
 const dayjs = require('dayjs');
 const utc = require('dayjs/plugin/utc');
 const timezone = require('dayjs/plugin/timezone');
-const pakasir = require('./pakasir');
 const { execSync } = require('child_process');
 const { RouterOSAPI } = require('node-routeros');
 const { prosesTransaksi, startPayment } = require('./order-checker');
-const { db, getUciValue, generateQRWithLogoBuffer, saveLog, tambahUserMikrotik } = require('./function');
+const { db, getUciValue, ConvertCRC16, convertQris, generateQRWithLogoBuffer, saveLog, tambahUserMikrotik, unisolirPPPoE } = require('./function');
+
+const systemTz = getUciValue('system.@system[0].zonename');
+
+if (systemTz && systemTz.trim() !== '') {
+    process.env.TZ = systemTz.trim();
+}
 
 const getWIBString = () => {
   const now = new Date();
@@ -27,15 +32,29 @@ const getWIBString = () => {
 };
 
 const app = express();
-const PORT = getUciValue('wifi-payment.@wifi_payment[0].app_port') || 3000;
-const MODE = getUciValue('wifi-payment.@wifi_payment[0].mode') || 'polling';
+const PORT = getUciValue('wifi-payment.@wifi_payment[0].app_port');
+const API = getUciValue('wifi-payment.@wifi_payment[0].api_provider');
+
+process.on('uncaughtException', (err) => {
+    if (err.message && (err.message.includes('!empty') || err.message.includes('UNREGISTEREDTAG'))) {
+    } else {
+        console.error('Terjadi Error Kritis:', err);
+    }
+});
 
 app.use(cors({ origin: '*', methods: ['GET', 'POST'] }));
 app.use(express.json());
 
 app.post('/api/order', (req, res) => {
-    const { paket, harga, mac, durasi } = req.body;
+    const { paket, harga, mac, durasi, username } = req.body;
+    
+    const targetMac = mac; 
+    const isPPPoE = !!username;
     const tanggal = getWIBString();
+
+    if (!targetMac) {
+        return res.status(400).json({ error: 'Identifikasi target (mac/ip) tidak valid.' });
+    }
 
     const cekQuery = `
         SELECT order_id FROM orders
@@ -44,43 +63,97 @@ app.post('/api/order', (req, res) => {
         AND datetime(created_at) > datetime('now', '-5 minutes')
         LIMIT 1`;
 
-    db.get(cekQuery, [mac], async (err, row) => {
+    db.get(cekQuery, [targetMac], async (err, row) => {
         if (err) return res.status(500).json({ error: 'Database error' });
         
         if (row) {
             return res.status(409).json({ error: 'Order aktif ditemukan', id: row.order_id });
         }
 
-        const order_id = 'VC' + Date.now() + crypto.randomBytes(2).toString('hex').toUpperCase();
-        let result;
+        const order_id = (isPPPoE ? 'PPP' : 'VCR') + Date.now() + crypto.randomBytes(2).toString('hex').toUpperCase();
+        let result = {};
         let qrBase64;
 
         try {
-            result = await pakasir.create(order_id, harga);
+            const apiProvider = getUciValue('wifi-payment.@wifi_payment[0].api_provider');
+            const randomFee = Math.floor(Math.random() * (100 - 50 + 1)) + 50;
+            const baseHarga = parseInt(harga, 10);
+            const totalPaymentAmount = baseHarga + randomFee;
             const logoPath = path.join(__dirname, 'qris', 'logo.png');
-            const qrBuffer = await generateQRWithLogoBuffer(result.payment_number, logoPath);
-            qrBase64 = `data:image/png;base64,${qrBuffer.toString('base64')}`;
+
+            if (apiProvider === 'gopay') {
+                let qrisStatis = getUciValue('wifi-payment.@wifi_payment[0].gopay_qris');
+                if (!qrisStatis) {
+                    throw new Error("QRIS statis / ID kosong");
+                }
+
+                const sessionPath = '/etc/wifi-payment/.gobiz_session.json';
+
+                if (!fs.existsSync(sessionPath)) {
+                    saveLog(`[Gobiz] Sesi GoBiz tidak ditemukan, Silahkan login dulu!.`);
+                    throw new Error("API Provider GoBiz Belum di setting.");
+                }
+
+                const dynamicQrisString = convertQris(qrisStatis, totalPaymentAmount.toString());
+                const qrBuffer = await generateQRWithLogoBuffer(dynamicQrisString, logoPath);
+                qrBase64 = `data:image/png;base64,${qrBuffer.toString('base64')}`;
+
+                result = {
+                    order_id: order_id,
+                    amount: baseHarga,
+                    fee: randomFee,
+                    total_payment: totalPaymentAmount,
+                    status: 'pending',
+                    payment_number: dynamicQrisString,
+                    txn_id: null
+                };
+
+            } else if (apiProvider === 'shopee') {
+                let qrisStatis = getUciValue('wifi-payment.@wifi_payment[0].shopee_qris');
+                if (!qrisStatis) {
+                    throw new Error("QRIS statis / ID kosong");
+                }
+
+                const dynamicQrisString = convertQris(qrisStatis, totalPaymentAmount.toString());
+                const qrBuffer = await generateQRWithLogoBuffer(dynamicQrisString, logoPath);
+                qrBase64 = `data:image/png;base64,${qrBuffer.toString('base64')}`;
+
+                result = {
+                    order_id: order_id,
+                    amount: baseHarga,
+                    fee: randomFee,
+                    total_payment: totalPaymentAmount,
+                    status: 'pending',
+                    payment_number: dynamicQrisString
+                };
+            } else {
+                throw new Error(`Provider pembayaran "${apiProvider}" tidak dikenal.`);
+            }
+
         } catch (err) {
-            saveLog(err);
-            return res.status(500).json({ error: 'Gagal membuat QRIS' });
+            saveLog(`❌ Error buat order: ${err.message}`);
+            return res.status(500).json({ error: 'Gagal membuat QRIS: ' + err.message });
         }
+
+        const durasiVal = isPPPoE ? '30d' : durasi;
+        const voucherVal = isPPPoE ? username : null;
 
         db.run(
             `INSERT INTO orders (
-                order_id, mac_addr, amount, fee, total_payment, status, payment_number, created_at, paket, durasi
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                order_id, mac_addr, amount, fee, total_payment, status, payment_number, created_at, paket, durasi, voucher_code
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             [
-                result.order_id, mac, result.amount, result.fee, result.total_payment, result.status, result.payment_number, tanggal, paket, durasi
+                result.order_id, targetMac, result.amount, result.fee, result.total_payment, result.status, result.payment_number, tanggal, paket, durasiVal, voucherVal
             ],
             function (err) {
                 if (err) {
                     saveLog(err);
-                    return res.status(500).json({ error: 'Gagal membuat order' });
+                    return res.status(500).json({ error: 'Gagal menyimpan order ke database' });
                 }
 
                 res.json({
                     id: result.order_id,
-                    mac,
+                    target: targetMac,
                     paket,
                     harga: result.amount,
                     fee: result.fee,
@@ -94,9 +167,28 @@ app.post('/api/order', (req, res) => {
     });
 });
 
+app.get('/api/getip', (req, res) => {
+    let clientIp = req.headers['x-forwarded-for'] || req.socket.remoteAddress || req.ip;
+    if (clientIp.includes('::ffff:')) {
+        clientIp = clientIp.split('::ffff:')[1];
+    }
+    if (clientIp.includes(',')) {
+        clientIp = clientIp.split(',')[0].trim();
+    }
+    res.json({ ip: clientIp });
+});
+
 app.get('/api/order/:id', (req, res) => {
   db.get(`SELECT * FROM orders WHERE order_id = ?`, [req.params.id], (err, row) => {
     if (!row) return res.status(404).json({ error: 'Tidak ditemukan' });
+    
+    const currentTz = process.env.TZ || 'Asia/Jakarta';
+    const orderTime = dayjs.tz(row.created_at, "YYYY-MM-DD HH:mm:ss", currentTz);
+    const now = dayjs().tz(currentTz);
+    const expireDate = orderTime.add(5, 'minute');
+    
+    row.sisa_waktu_detik = expireDate.diff(now, 'second'); 
+
     res.json(row); 
   });
 });
@@ -191,42 +283,80 @@ app.get("/api/profile", async (req, res) => {
   }
 });
 
-app.post('/api/callback/payment', async (req, res) => {
-    
-    if (MODE !== 'callback') {
-        return res.status(200).json({ 
-            success: false, 
-            message: "Callback ignored: Server is in polling mode" 
+app.post('/api/callback/payment/:provider', async (req, res) => {
+    const { provider } = req.params;
+    const activeApi = getUciValue('wifi-payment.@wifi_payment[0].api_provider');
+
+    if (provider.toLowerCase() !== activeApi.toLowerCase()) {
+        saveLog(`[Callback] Menerima pembayaran dari '${provider}', Tapi sistem sedang menggunakan '${activeApi}'.`);
+        return res.status(400).json({ 
+            error: `Callback ignored. Active provider is ${activeApi}` 
         });
     }
-    
-    const { order_id, status, amount, payment_method } = req.body;
-    
-    saveLog(`[CALLBACK] Menerima push status ${status} untuk order ${order_id}`);
 
-    res.status(200).json({ 
-        success: true, 
-        message: "Callback received" 
-    });
+    let amount, reff_id, payment_method, isSuccess;
 
-    if (status === 'completed') {
-        db.get(`SELECT * FROM orders WHERE order_id = ?`, [order_id], async (err, payment) => {
-            if (err || !payment) return saveLog(`⚠️ Callback Error: Order ${order_id} tidak ditemukan/DB error.`);
-            
-            if (payment.status === 'complete') return;
+    if (provider === 'gopay') {
+        const { status, amount: amt, tx_id, payment_type } = req.body;
+        
+        amount = amt;
+        reff_id = tx_id;
+        payment_method = payment_type;
+        isSuccess = (status === 'success');
+        
+        saveLog(`[Callback] Menerima Pembayaran dari GoPay, Nominal: ${amount} | RefID: ${reff_id}`);
+        
+    } else if (provider === 'shopee') {
+        const { status: shopeeStatus, data } = req.body;
+        if (!data) return res.status(400).json({ error: "Invalid payload structure" });
+    
+        amount = Number(data.amount);
+        reff_id = data.transaction_id;
+        payment_method = data.issuer;
+        isSuccess = (shopeeStatus === 'success');
+    
+        saveLog(`[Callback] Menerima Pembayaran dari Shopee, Nominal: ${amount} | RefID: ${reff_id}`);
+
+    } else {
+        return res.status(400).json({ error: "Provider tidak dikenal" });
+    }
+
+    res.status(200).json({ message: "Callback received" });
+
+    if (isSuccess) {
+        const query = `SELECT * FROM orders WHERE total_payment = ? AND status = 'pending' ORDER BY created_at DESC LIMIT 1`;
+        const queryParam = [amount];
+
+        db.get(query, queryParam, (err, payment) => {
+            if (err) {
+                return saveLog(`🚫 Error saat mencari order dengan nominal ${amount}: ${err.message}`);
+            }
+            if (!payment) {
+                return saveLog(`⚠️ Callback diterima tapi transaksi tidak ditemukan.`);
+            }
 
             db.run(
-                `UPDATE orders SET status = ?, paid_at = ? WHERE order_id = ?`,
-                ['complete', dayjs().format('YYYY-MM-DD HH:mm:ss'), order_id], 
-                async (err) => {
-                    if (err) return saveLog(`❌ Gagal update status di database untuk ${order_id}`);
+                `UPDATE orders SET status = ?, paid_at = ?, reff_id = ? WHERE order_id = ?`,
+                ['complete', dayjs().format('YYYY-MM-DD HH:mm:ss'), reff_id, payment.order_id], 
+                async (updateErr) => {
+                    if (updateErr) return saveLog(`🚫 Gagal update transaksi ${payment.order_id}`);
                     
-                    saveLog(`✅ Order ${order_id} Sukses (via Callback)! Dibayar pakai ${payment_method || 'QRIS'}`);
+                    saveLog(`✅ Order ${payment.order_id} Sukses via Callback ${provider}! ${reff_id ? '(RefID: ' + reff_id + ')' : ''}`);
 
-                    const username = await tambahUserMikrotik(payment.mac_addr, payment.paket, order_id, payment.durasi);
-                    
-                    if (username) {
-                        db.run(`UPDATE orders SET voucher_code = ? WHERE order_id = ?`, [username, order_id]);
+                    try {
+                        if (payment.order_id.startsWith('PPP')) {
+                            await unisolirPPPoE(payment.voucher_code, payment.paket);
+                        } else {
+                            const username = await tambahUserMikrotik(payment.mac_addr, payment.paket, payment.order_id, payment.durasi);
+                            
+                            if (username) {
+                                db.run(`UPDATE orders SET voucher_code = ? WHERE order_id = ?`, [username, payment.order_id], (err) => {
+                                    if(err) saveLog(`🚫 Gagal update voucher_code untuk ${payment.order_id}`);
+                                });
+                            }
+                        }
+                    } catch (processErr) {
+                        saveLog(`🚫 Error saat memproses Mikrotik untuk order ${payment.order_id}: ${processErr.message}`);
                     }
                 }
             );
@@ -234,12 +364,151 @@ app.post('/api/callback/payment', async (req, res) => {
     }
 });
 
+app.get('/api/isolir-list', async (req, res) => {
+    try {
+        const targetIp = req.query.ip;
+
+        if (!targetIp) {
+            return res.status(400).json({
+                success: false
+            });
+        }
+
+        const host = getUciValue('wifi-payment.@wifi_payment[0].mt_host');
+        const user = getUciValue('wifi-payment.@wifi_payment[0].mt_user');
+        const pass = getUciValue('wifi-payment.@wifi_payment[0].mt_pass');
+
+        const api = new RouterOSAPI({ host, user, password: pass, timeout: 5000 });
+        await api.connect();
+        
+        let allActive = [];
+        try {
+            allActive = await api.write('/ppp/active/print');
+        } catch (e) {
+        }
+
+        if (!allActive || allActive.length === 0) {
+            await api.close();
+            return res.status(404).json({ 
+                success: false, 
+                ip: targetIp
+            });
+        }
+
+        const pppActive = allActive.find(p => p.address === targetIp);
+
+        if (!pppActive) {
+            await api.close();
+            return res.status(404).json({ 
+                success: false, 
+                ip: targetIp, 
+                error: 'IP Anda tidak terdaftar di sistem PPPoE kami!.' 
+            });
+        }
+
+        const username = pppActive.name;
+
+        let allSecrets = [];
+        try {
+            allSecrets = await api.write('/ppp/secret/print');
+        } catch (e) {
+        }
+        
+        await api.close();
+
+        const secret = allSecrets.find(s => s.name === username);
+
+        if (!secret) {
+            return res.status(404).json({ 
+                success: false, 
+                ip: targetIp, 
+                username: username
+            });
+        }
+
+        const comment = secret.comment || '';
+        const parts = comment.split('|');
+        
+        if (parts.length < 6) {
+            return res.status(400).json({ 
+                success: false, 
+                ip: targetIp, 
+                username: username,
+                commentRaw: comment
+            });
+        }
+
+        const hargaBersih = parts[3].replace(/\./g, '');
+
+        return res.json({ 
+            success: true, 
+            ip: targetIp, 
+            username: username,
+            data: {
+                status: parts[0],
+                nomorhp: parts[1],
+                paket: parts[2],
+                harga: parseInt(hargaBersih, 10),
+                exp: parts[4],
+                nunggak: parts[5]
+            }
+        });
+
+    } catch (err) {
+        saveLog("Gagal mengecek isolir list: " + err.message);
+        res.status(500).json({ error: "Gagal terhubung ke RouterOS." });
+    }
+});
+
+app.get('/api/cek-order-ppp/:ip', (req, res) => {
+    const ipAddress = req.params.ip;
+
+    const query = `
+        SELECT * FROM orders 
+        WHERE mac_addr = ? 
+        AND order_id LIKE 'PPP%' 
+        AND status = 'pending' 
+        AND datetime(created_at) > datetime('now', '-5 minutes') 
+        ORDER BY created_at DESC 
+        LIMIT 1
+    `;
+
+    db.get(query, [ipAddress], (err, row) => {
+        if (err) {
+            return res.status(500).json({ success: false, error: 'Database error' });
+        }
+        
+        if (!row) {
+            return res.status(404).json({ success: false, message: 'Tidak ada order pending untuk IP ini' });
+        }
+
+        const createdAtDate = dayjs(row.created_at);
+        const expireDate = createdAtDate.add(5, 'minute');
+        const sisaMilidetik = expireDate.diff(dayjs());
+        const sisaDetik = Math.floor(sisaMilidetik / 1000);
+
+        if (sisaDetik > 0) {
+            res.json({
+                success: true,
+                data: {
+                    id: row.order_id,
+                    harga: row.amount,
+                    fee: row.fee,
+                    total_payment: row.total_payment,
+                    payment_number: row.payment_number,
+                    qr: `/api/qr/${row.order_id}`,
+                    sisa_waktu_detik: sisaDetik,
+                    username: row.voucher_code
+                }
+            });
+        } else {
+            res.status(404).json({ success: false, message: 'Order sudah expired' });
+        }
+    });
+});
+
 app.listen(PORT, '0.0.0.0', () => {
-  saveLog(`Server API & QRIS aktif di port ${PORT}`);
-  if (MODE === 'callback') {
-    saveLog(`⚙️ Berjalan di mode: CALLBACK (Webhook)`);
-  } else {
-    saveLog(`⚙️ Berjalan di mode: POLLING`);
+    saveLog(`Server API & QRIS aktif di port ${PORT}`);
+    saveLog(`Api Provider: ${API}`);
     startPayment();
-  }
 });

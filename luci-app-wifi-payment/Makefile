@@ -10,7 +10,7 @@ LUCI_DESCRIPTION:=Payment Gateway for MikroTik.
 LUCI_MAINTAINER:=Maizil41 <maizilpc7@gmail.com>
 
 PKG_MAINTAINER:=Maizil41 <maizilpc7@gmail.com>
-PKG_VERSION:=1.3
+PKG_VERSION:=2.2
 PKG_RELEASE:=1
 PKG_LICENSE:=Apache-2.0
 PKG_ARCH:=all
